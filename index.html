@@ -86,7 +86,12 @@ window.TTSync = (function () {
     },
 
     write: function (code, state) {
-      return stateRef(code).set(state).catch(function (e) { console.warn("[tt] write failed:", e); });
+      /* Wait for the anonymous session before writing. Once the rules require
+         auth, a write that raced sign-in would be rejected outright. */
+      return (authP || Promise.resolve())
+        .catch(function () {})
+        .then(function () { return stateRef(code).set(state); })
+        .catch(function (e) { console.warn("[tt] write failed:", e); });
     },
 
     /* Atomic join. Firebase retries this against fresh data on conflict, so
@@ -150,7 +155,7 @@ const { useState, useEffect, useRef, useCallback } = React;
 
 /* ------------------------------------------------------------------ */
 /*  SONG DECK  ->  [title, artist, year, genre]                        */
-const BUILD = "b8";
+const BUILD = "b9";
 /* ------------------------------------------------------------------ */
 const SONGS = [
   ["Rock Around the Clock", "Bill Haley & His Comets", 1954, "rock"],
