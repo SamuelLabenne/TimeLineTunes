@@ -37,22 +37,45 @@ resolves to a playable preview.
 
 ## Music
 
-Clips come from the **iTunes Search API** — no key, no account, no server. It
-returns 30-second previews and sends `Access-Control-Allow-Origin: *`, so the
-browser can call it directly.
+Clip URLs for all 266 songs are **resolved ahead of time and shipped in the
+`PREVIEWS` array**, in the same order as `SONGS`. Starting a song reads that
+array and contacts no API at all.
 
-The clip loads and plays **only on the phone of the player whose turn it is**.
-Nobody else gets a player, which keeps other phones silent and stops four
-devices each firing their own lookups. iTunes rate-limits per IP — confirmed
-while building the deck — so requests are paced 600ms apart.
+> **Why, and don't undo this.** Two iPhones could not reliably reach
+> `itunes.apple.com/search`: `fetch` threw `TypeError` in Safari and Brave
+> alike, while Android and desktop on the same Wi-Fi were fine. Refreshing
+> sometimes succeeded, so it was intermittent rather than blocked outright.
+> That fits a shared egress IP (iOS Private Relay, the per-network "Limit IP
+> Address Tracking" setting) hitting Apple's per-IP rate limit. A throttled
+> reply carries **no CORS headers**, so the browser cannot surface a status
+> code and it arrives as a bare `TypeError`, which reads like a dead network
+> rather than a 403.
+>
+> The clips live on `audio-ssl.itunes.apple.com`, a different host, which
+> stayed reachable from those phones throughout. Confirmed on-device: clip
+> download and playback both pass while the search API still reports blocked.
+
+The search API is only consulted now when a stored URL is missing or has gone
+stale, in which case the audio element's `error` event triggers one live
+lookup. On a phone where that API is blocked the fallback will not succeed, so
+if clip URLs ever rot in bulk, re-resolve all 266 rather than leaning on it.
+
+The clip plays **only on the phone of the player whose turn it is**. Nobody
+else gets a player, which keeps other phones silent.
+
+**Sound check** on the home screen runs the whole audio path on the device it
+is tapped from and names the step that breaks. It also prints the build id, so
+a phone serving a stale cached copy is easy to spot. Ask for its output before
+debugging any "no clip" report.
+
+A refused `play()` must never be reported as a missing clip. Safari refuses far
+more readily than Chrome, and conflating the two is what made one Android phone
+look like the only device where audio worked.
 
 Spotify is used only for the *post-reveal* "play the whole thing" link. It is
 deliberately not used for playback: full tracks need Premium, `preview_url` is
 being withdrawn from the Web API, and the embed iframe shows the title and
 artwork, which would spoil the guess.
-
-If a clip genuinely can't be found for a song, that turn falls back to the
-manual DJ panel automatically.
 
 ## Multiplayer
 
