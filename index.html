@@ -1000,7 +1000,16 @@ function App() {
 
   const quit = () => {
     stopAudio();
-    setGame(null); setCode(""); setMyId(null); setSlot(null); setView("home");
+    /* Leaving means leaving: drop the saved seat, or rejoining under a new
+       name would silently restore the old one. */
+    if (code) { try { localStorage.removeItem(seatKey(code)); } catch (e) {} }
+    try {
+      if (window.location.search) {
+        window.history.replaceState({}, "", window.location.pathname);
+      }
+    } catch (e) {}
+    setGame(null); setCode(""); setMyId(null); setSlot(null);
+    setJoinCode(""); setJoinErr(""); setView("home");
   };
 
   /* ---------------------------------------------------------------- */

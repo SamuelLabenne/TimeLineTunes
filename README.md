@@ -59,19 +59,14 @@ it does not authorise anything. Access is controlled by the rules below plus
 anonymous auth. (A *service account* key is a different thing entirely and must
 never go in this repo.)
 
-### 1. Authorised domains — required, or rooms break in production
+### 1. Authorised domains — not needed
 
-Firebase Authentication only allows sign-in from domains you list. `localhost`
-works out of the box; the live site does not.
+Firebase's *Authorised domains* list gates OAuth popup and redirect sign-in. It
+does **not** gate anonymous sign-in, which is all this app uses. Verified from
+the deployed site: anonymous auth and database writes both succeed from
+`samuellabenne.github.io` with the domain absent from that list.
 
-**Console → Authentication → Settings → Authorised domains → Add domain:**
-
-```
-samuellabenne.github.io
-```
-
-Without this, anonymous sign-in fails on the deployed site and no one can create
-or join a room.
+Only add it if you later introduce Google or email sign-in.
 
 ### 2. Security rules
 
