@@ -150,6 +150,7 @@ const { useState, useEffect, useRef, useCallback } = React;
 
 /* ------------------------------------------------------------------ */
 /*  SONG DECK  ->  [title, artist, year, genre]                        */
+const BUILD = "b7";
 /* ------------------------------------------------------------------ */
 const SONGS = [
   ["Rock Around the Clock", "Bill Haley & His Comets", 1954, "rock"],
@@ -722,6 +723,9 @@ async function paced(fn) {
 }
 
 const previewFail = new Map();
+/* Why a lookup came back empty: "net" (request never landed) vs "nomatch"
+   (iTunes answered, nothing usable). These need different advice. */
+const previewReason = new Map();
 
 async function getPreview(idx) {
   if (previewCache.has(idx)) return previewCache.get(idx);
@@ -745,11 +749,13 @@ async function getPreview(idx) {
     previewFail.set(idx, n);
     if (n < 2) { await new Promise((r) => setTimeout(r, 700)); return getPreview(idx); }
     previewFail.set(idx, 0);
+    previewReason.set(idx, "net");
     return null;
   }
 
   const hit = pickTrack(data.results, title, artist);
   const url = hit ? hit.previewUrl : null;
+  previewReason.set(idx, url ? null : "nomatch");
   previewCache.set(idx, url);   // only ever cache a definitive answer
   return url;
 }
@@ -829,6 +835,7 @@ function App() {
   const [showScores, setShowScores] = useState(false);
   const [fallbackOpen, setFallbackOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [check, setCheck] = useState(null);
 
   /* -- ?room=CODE deep link (QR scan lands here) -- */
   useEffect(() => {
@@ -905,6 +912,7 @@ function App() {
 
   const [progress, setProgress] = useState(0);
   const [playErr, setPlayErr] = useState(false);
+  const [aReason, setAReason] = useState(null);
 
   useEffect(() => {
     const a = new Audio();
@@ -932,6 +940,14 @@ function App() {
     };
   }, []);
 
+  const [retryNonce, setRetryNonce] = useState(0);
+  const retryLookup = () => {
+    if (currentIdx != null) {
+      try { previewCache.delete(currentIdx); previewReason.delete(currentIdx); } catch (e) {}
+    }
+    setRetryNonce((n) => n + 1);
+  };
+
   const currentIdx = game && game.order ? game.order[game.pos] : null;
 
   /* Only the player whose turn it is loads or plays a clip. Everyone else's
@@ -956,9 +972,12 @@ function App() {
     setPlaying(false);
     getPreview(currentIdx).then((url) => {
       if (dead) return;
-      if (url && audioRef.current) { audioRef.current.src = url; setAStatus("ready"); }
-      else setAStatus("none");
-    }).catch(() => { if (!dead) setAStatus("none"); });
+      if (url && audioRef.current) {
+        audioRef.current.src = url; setAReason(null); setAStatus("ready");
+      } else {
+        setAReason(previewReason.get(currentIdx) || "nomatch"); setAStatus("none");
+      }
+    }).catch(() => { if (!dead) { setAReason("net"); setAStatus("none"); } });
     /* Warm the next few so the DJ never waits on a lookup mid-party. */
     if (game && game.order) {
       for (let k = 1; k <= 3; k++) {
@@ -967,7 +986,7 @@ function App() {
       }
     }
     return () => { dead = true; };
-  }, [currentIdx, myTurn]);
+  }, [currentIdx, myTurn, retryNonce]);
 
   const togglePlay = () => {
     const a = audioRef.current;
@@ -996,6 +1015,49 @@ function App() {
     if (a) { a.pause(); try { a.currentTime = 0; } catch (e) {} }
     setPlaying(false);
     setProgress(0);
+  };
+
+  /* Runs the whole audio path on THIS device and reports where it breaks.
+     Needed because the failures only show up on phones I can't inspect. */
+  const soundCheck = async () => {
+    const L = [];
+    const push = (s) => { L.push(s); setCheck([...L]); };
+    setCheck([]);
+    push("Build " + BUILD);
+
+    const term = "Queen Bohemian Rhapsody";
+    let data = null;
+    try {
+      const r = await fetch("https://itunes.apple.com/search?media=music&entity=song&limit=5&term=" + encodeURIComponent(term));
+      push("1. Search request: HTTP " + r.status);
+      if (r.ok) { data = await r.json(); push("2. Reply parsed: " + (data.resultCount) + " results"); }
+      else push("2. Reply not usable");
+    } catch (e) {
+      push("1. Search request FAILED: " + (e && e.name ? e.name : String(e)).slice(0, 40));
+    }
+
+    const hit = data && data.results ? data.results.find((x) => x.previewUrl) : null;
+    push("3. Playable clip found: " + (hit ? "yes" : "NO"));
+    if (!hit) return;
+
+    const a = new Audio();
+    a.playsInline = true; a.preload = "auto"; a.src = hit.previewUrl;
+    const loaded = await new Promise((res) => {
+      a.addEventListener("canplay", () => res("yes"), { once: true });
+      a.addEventListener("error", () => res("NO, could not decode"), { once: true });
+      setTimeout(() => res("NO, timed out after 10s"), 10000);
+    });
+    push("4. Clip loaded: " + loaded);
+    if (loaded !== "yes") return;
+
+    try {
+      await a.play();
+      push("5. Playback allowed: yes");
+      setTimeout(() => { try { a.pause(); } catch (e) {} }, 2500);
+      push("You should hear music now. If not, check the silent switch.");
+    } catch (e) {
+      push("5. Playback BLOCKED: " + (e && e.name ? e.name : "unknown"));
+    }
   };
 
   /* -- actions -- */
@@ -1184,6 +1246,16 @@ function App() {
               <li>Spend a token to throw away a song you have no clue about.</li>
             </ol>
           </div>
+          <div style={{ marginTop: 16, textAlign: "center" }}>
+            <button className="tt-mini" onClick={soundCheck}>Sound check</button>
+          </div>
+          {check && (
+            <div className="tt-card" style={{ marginTop: 10 }}>
+              {check.map((l, i) => (
+                <div key={i} className="tt-note" style={{ marginBottom: 3 }}>{l}</div>
+              ))}
+            </div>
+          )}
           <p className="tt-note" style={{ marginTop: 14 }}>
             The clip only plays on the phone of whoever's guessing, so nobody else can peek or
             place a card on your timeline. If a track can't be found, there's a small
@@ -1550,11 +1622,15 @@ function App() {
               </>
             ) : aStatus === "none" ? (
               <>
-                <div className="tt-kicker">No clip for this one</div>
+                <div className="tt-kicker">
+                  {aReason === "net" ? "Couldn't reach the music search" : "No clip for this one"}
+                </div>
                 <p className="tt-note" style={{ textAlign: "center", maxWidth: 320 }}>
-                  Hand the phone to someone who isn't guessing. They can play it and
-                  you keep your ears clean.
+                  {aReason === "net"
+                    ? "Your phone couldn't load the clip. Check the connection and try again."
+                    : "Hand the phone to someone who isn't guessing. They can play it and you keep your ears clean."}
                 </p>
+                <button className="tt-btn gold sm" onClick={retryLookup}>Try again</button>
                 <button className="tt-mini" onClick={() => setFallbackOpen(!fallbackOpen)}>
                   Open it in Spotify
                 </button>
