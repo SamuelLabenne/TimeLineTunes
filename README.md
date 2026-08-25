@@ -11,6 +11,7 @@ N cards wins.
 | File | What it is |
 |---|---|
 | `index.html` | The whole app. Single self-contained file, no build step. **Single source of truth.** |
+| | Fonts: Luckiest Guy (display) + Fredoka (body), from Google Fonts. |
 | `database.rules.json` | Firebase Realtime Database security rules. Paste into the console (see below). |
 
 There is deliberately no build step. Edit `index.html`, `git push`, and GitHub
@@ -22,11 +23,28 @@ CDN URLs.
 > `import` into a classic script, and the page rendered blank. The preset is now
 > also explicitly registered with `runtime: "classic"` as a second line of defence.
 
+## The deck
+
+266 songs as `[title, artist, year, genre]`, genre being one of `hiphop`, `pop`,
+`rock`, `dance`. The setup screen filters on genre and year range.
+
+**Song indices are load-bearing.** Timelines and in-flight rooms store indices
+into `SONGS`, so new songs must be *appended*. Reordering or inserting breaks
+any saved room.
+
+All 54 hip hop additions were checked against iTunes before shipping — every one
+resolves to a playable preview.
+
 ## Music
 
 Clips come from the **iTunes Search API** — no key, no account, no server. It
 returns 30-second previews and sends `Access-Control-Allow-Origin: *`, so the
 browser can call it directly.
+
+The clip loads and plays **only on the phone of the player whose turn it is**.
+Nobody else gets a player, which keeps other phones silent and stops four
+devices each firing their own lookups. iTunes rate-limits per IP — confirmed
+while building the deck — so requests are paced 600ms apart.
 
 Spotify is used only for the *post-reveal* "play the whole thing" link. It is
 deliberately not used for playback: full tracks need Premium, `preview_url` is
@@ -93,6 +111,7 @@ sensitive is ever stored — only song indices and nicknames.
   answers (Stayin' Alive → 1983, Sabotage → 2005, Empire State of Mind → 2023).
   Use MusicBrainz first-release-date instead.
 - Deck exhaustion ends the game abruptly.
-- The host can still act for any player (`isMine` includes `amHost`).
+- Rooms are never deleted, so the database accumulates finished games. They are
+  tiny, but there is no TTL.
 - Timeline rail doesn't auto-scroll; awkward past ~8 cards on a narrow phone.
 - No steal mechanic, which is where a lot of real Hitster's tension lives.
