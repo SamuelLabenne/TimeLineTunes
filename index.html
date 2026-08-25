@@ -903,8 +903,8 @@ function App() {
   const [aStatus, setAStatus] = useState("idle");  // idle|loading|ready|none
   const [playing, setPlaying] = useState(false);
 
-  const unlockedRef = useRef(false);
   const [progress, setProgress] = useState(0);
+  const [playErr, setPlayErr] = useState(false);
 
   useEffect(() => {
     const a = new Audio();
@@ -918,26 +918,17 @@ function App() {
     a.addEventListener("timeupdate", time);
     audioRef.current = a;
 
-    /* iOS/Safari will not play audio that was not started by a user gesture.
-       Prime the element on the very first touch so the first real Play is
-       instant instead of silently refused. */
-    const unlock = () => {
-      if (unlockedRef.current) return;
-      unlockedRef.current = true;
-      try { a.load(); } catch (e) {}
-      window.removeEventListener("touchend", unlock);
-      window.removeEventListener("pointerdown", unlock);
-    };
-    window.addEventListener("touchend", unlock, { once: true, passive: true });
-    window.addEventListener("pointerdown", unlock, { once: true });
+    /* No "unlock" handler here on purpose. An earlier version called
+       a.load() on the first pointerdown, which lands between pointerdown and
+       click on the record itself: load() restarts resource selection and the
+       play() that follows a moment later gets aborted. Calling play() straight
+       from the tap handler is the pattern Safari actually wants. */
 
     return () => {
       a.pause();
       a.removeEventListener("ended", end);
       a.removeEventListener("pause", end);
       a.removeEventListener("timeupdate", time);
-      window.removeEventListener("touchend", unlock);
-      window.removeEventListener("pointerdown", unlock);
     };
   }, []);
 
@@ -959,6 +950,7 @@ function App() {
     }
     let dead = false;
     setFallbackOpen(false);
+    setPlayErr(false);
     setAStatus("loading");
     if (audioRef.current) { audioRef.current.pause(); audioRef.current.removeAttribute("src"); }
     setPlaying(false);
@@ -980,17 +972,21 @@ function App() {
   const togglePlay = () => {
     const a = audioRef.current;
     if (!a || aStatus !== "ready") return;
-    unlockedRef.current = true;
     if (playing) { a.pause(); setPlaying(false); return; }
-    try { a.currentTime = 0; } catch (e) {}
+    try { if (a.currentTime > 0.05) a.currentTime = 0; } catch (e) {}
     setProgress(0);
+    setPlayErr(false);
     const p = a.play();
     if (p && p.catch) {
-      p.catch(() => {
-        /* One retry: on iOS the first attempt can be refused while the
-           element is still settling, even inside a gesture. */
-        const again = a.play();
-        if (again && again.catch) again.catch(() => { setPlaying(false); setAStatus("none"); });
+      p.catch((e) => {
+        /* A refused or interrupted play() means the browser would not start
+           playback. It does NOT mean the clip is missing, and reporting it as
+           "no clip" is what sent people to Spotify with a perfectly good
+           track loaded. Safari refuses far more often than Chrome, which is
+           why one Android phone always looked like the only one that worked. */
+        setPlaying(false);
+        if (e && e.name === "AbortError") return;   // we paused it ourselves
+        setPlayErr(true);
       });
     }
     setPlaying(true);
@@ -1540,20 +1536,19 @@ function App() {
                   <span style={{ width: Math.round(progress * 100) + "%" }} />
                 </div>
                 <div className="tt-status">
-                  {playing ? "Playing 30 seconds" : "Tap to play"}
+                  {playErr ? "Tap the record again" : playing ? "Playing 30 seconds" : "Tap to play"}
                 </div>
+                {playErr && (
+                  <p className="tt-note" style={{ textAlign: "center", maxWidth: 320 }}>
+                    Your phone blocked the sound. The clip is loaded, so tapping again
+                    usually starts it. Check the silent switch if it stays quiet.
+                  </p>
+                )}
                 <button className="tt-mini" onClick={() => setFallbackOpen(!fallbackOpen)}>
                   Not working?
                 </button>
               </>
-            ) : aStatus === "loading" ? (
-              <>
-                <div className="tt-vinyl loading" aria-hidden="true">
-                  <span className="tt-label" style={{ background: PALETTE[cur.c].hex }} />
-                </div>
-                <div className="tt-status">Finding the track…</div>
-              </>
-            ) : (
+            ) : aStatus === "none" ? (
               <>
                 <div className="tt-kicker">No clip for this one</div>
                 <p className="tt-note" style={{ textAlign: "center", maxWidth: 320 }}>
@@ -1563,6 +1558,15 @@ function App() {
                 <button className="tt-mini" onClick={() => setFallbackOpen(!fallbackOpen)}>
                   Open it in Spotify
                 </button>
+              </>
+            ) : (
+              /* loading, or idle for the frame before the effect runs. Never
+                 show the Spotify fallback here: we have not looked yet. */
+              <>
+                <div className="tt-vinyl loading" aria-hidden="true">
+                  <span className="tt-label" style={{ background: PALETTE[cur.c].hex }} />
+                </div>
+                <div className="tt-status">Finding the track…</div>
               </>
             )}
 
