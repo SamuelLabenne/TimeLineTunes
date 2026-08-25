@@ -1,0 +1,6 @@
+.claude/
+.DS_Store
+
+# Superseded by index.html, which is now the single source of truth.
+# Kept locally only so nothing is lost; safe to delete.
+timeline-tunes.jsx

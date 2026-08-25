@@ -1,0 +1,1487 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0A0D13">
+<title>Timeline Tunes</title>
+<style>html,body,#root{margin:0;padding:0;background:#0A0D13;min-height:100%}</style>
+<!-- Pinned on purpose. An unpinned @babel/standalone shipped Babel 8, whose react
+     preset emits an ESM import into a classic script, and the page went blank. -->
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone@7.26.10/babel.min.js" crossorigin></script>
+<script src="https://unpkg.com/qrcode-generator@1.4.4/qrcode.js" crossorigin></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+/* ------------------------------------------------------------------ *
+ *  MULTI-PHONE SYNC  (Firebase Realtime Database)                     *
+ *                                                                     *
+ *  This config is meant to be public. It identifies the project; it   *
+ *  does not authorise anything. Access is controlled by the database  *
+ *  rules in database.rules.json plus anonymous auth.                  *
+ * ------------------------------------------------------------------ */
+var TT_FIREBASE = {
+  apiKey: "AIzaSyAXEuxuGcaAghZTxPb0osBgppype32culM",
+  authDomain: "timeline-tunes-5439c.firebaseapp.com",
+  databaseURL: "https://timeline-tunes-5439c-default-rtdb.europe-west1.firebasedatabase.app",
+  projectId: "timeline-tunes-5439c",
+  storageBucket: "timeline-tunes-5439c.firebasestorage.app",
+  messagingSenderId: "723391039822",
+  appId: "1:723391039822:web:971a6cf55e56f90411f61f"
+};
+
+window.TTSync = (function () {
+  var ok = false, db = null, authP = null;
+  try {
+    firebase.initializeApp(TT_FIREBASE);
+    db = firebase.database();
+    authP = firebase.auth().signInAnonymously().catch(function (e) {
+      console.warn("[tt] anonymous auth failed:", e && e.code);
+    });
+    ok = true;
+  } catch (e) {
+    console.warn("[tt] firebase unavailable:", e);
+  }
+
+  /* Firebase turns arrays into objects with numeric keys, and drops empty
+     ones entirely. Everything read back out of the DB goes through this. */
+  function toArr(v) {
+    if (Array.isArray(v)) return v;
+    if (!v || typeof v !== "object") return [];
+    return Object.keys(v).sort(function (a, b) { return a - b; }).map(function (k) { return v[k]; });
+  }
+  function norm(s) {
+    if (!s) return null;
+    s.players = toArr(s.players).map(function (p) { p.timeline = toArr(p.timeline); return p; });
+    s.order = toArr(s.order);
+    s.log = toArr(s.log);
+    return s;
+  }
+
+  var stateRef = function (c) { return db.ref("rooms/" + c + "/state"); };
+
+  return {
+    available: function () { return ok; },
+    ready: function () { return authP || Promise.resolve(); },
+    norm: norm,
+
+    create: function (code, state) {
+      return stateRef(code).set(state).then(function () { return true; })
+        .catch(function (e) { console.warn("[tt] create failed:", e); return false; });
+    },
+
+    get: function (code) {
+      return stateRef(code).once("value").then(function (s) { return norm(s.val()); })
+        .catch(function () { return null; });
+    },
+
+    write: function (code, state) {
+      return stateRef(code).set(state).catch(function (e) { console.warn("[tt] write failed:", e); });
+    },
+
+    /* Atomic join. Firebase retries this against fresh data on conflict, so
+       two phones tapping Join at the same instant can no longer clobber
+       each other -- which is what a plain read-modify-write used to do. */
+    join: function (code, player, palette) {
+      return stateRef(code).transaction(function (cur) {
+        if (cur === null) return cur;                 // no such room
+        var s = norm(cur);
+        if (s.phase !== "lobby") return;              // abort: already started
+        if (s.players.length >= 10) return;           // abort: full
+        var dup = s.players.filter(function (p) { return p.id === player.id; }).length;
+        if (!dup) {
+          player.c = s.players.length % palette;
+          s.players.push(player);
+        }
+        s.ts = Date.now();
+        return s;
+      }).then(function (r) {
+        if (!r.committed) return { ok: false, room: norm(r.snapshot && r.snapshot.val()) };
+        return { ok: true, room: norm(r.snapshot.val()) };
+      }).catch(function (e) {
+        console.warn("[tt] join failed:", e);
+        return { ok: false, room: null, err: e };
+      });
+    },
+
+    subscribe: function (code, cb) {
+      var r = stateRef(code);
+      var h = r.on("value", function (s) { cb(norm(s.val())); });
+      return function () { r.off("value", h); };
+    },
+
+    /* Presence lives outside /state so that writing the game state on every
+       turn does not wipe it. */
+    presence: function (code, id, name) {
+      var p = db.ref("rooms/" + code + "/presence/" + id);
+      p.onDisconnect().remove();
+      p.set({ name: name, t: firebase.database.ServerValue.TIMESTAMP });
+      return function () { try { p.remove(); } catch (e) {} };
+    },
+
+    watchPresence: function (code, cb) {
+      var r = db.ref("rooms/" + code + "/presence");
+      var h = r.on("value", function (s) { cb(s.val() || {}); });
+      return function () { r.off("value", h); };
+    }
+  };
+})();
+</script>
+
+<script>
+  /* Belt and braces: pin the JSX runtime to classic explicitly, so that a
+     future Babel major cannot silently blank the page again. */
+  Babel.registerPreset("tt-react", {
+    presets: [[Babel.availablePresets["react"], { runtime: "classic" }]]
+  });
+</script>
+<script type="text/babel" data-presets="tt-react">
+const { useState, useEffect, useRef, useCallback } = React;
+
+/* ------------------------------------------------------------------ */
+/*  SONG DECK  ->  [title, artist, year]                               */
+/* ------------------------------------------------------------------ */
+const SONGS = [
+  ["Rock Around the Clock", "Bill Haley & His Comets", 1954],
+  ["Hound Dog", "Elvis Presley", 1956],
+  ["Johnny B. Goode", "Chuck Berry", 1958],
+  ["What'd I Say", "Ray Charles", 1959],
+  ["I Want to Hold Your Hand", "The Beatles", 1963],
+  ["(I Can't Get No) Satisfaction", "The Rolling Stones", 1965],
+  ["Good Vibrations", "The Beach Boys", 1966],
+  ["Respect", "Aretha Franklin", 1967],
+  ["Purple Haze", "Jimi Hendrix", 1967],
+  ["Sunshine of Your Love", "Cream", 1967],
+  ["Hey Jude", "The Beatles", 1968],
+  ["Born to Be Wild", "Steppenwolf", 1968],
+  ["Come Together", "The Beatles", 1969],
+  ["Suspicious Minds", "Elvis Presley", 1969],
+  ["Let It Be", "The Beatles", 1970],
+  ["Imagine", "John Lennon", 1971],
+  ["What's Going On", "Marvin Gaye", 1971],
+  ["Stairway to Heaven", "Led Zeppelin", 1971],
+  ["Superstition", "Stevie Wonder", 1972],
+  ["Bohemian Rhapsody", "Queen", 1975],
+  ["Dancing Queen", "ABBA", 1976],
+  ["Hotel California", "Eagles", 1976],
+  ["Stayin' Alive", "Bee Gees", 1977],
+  ["We Will Rock You", "Queen", 1977],
+  ["I Will Survive", "Gloria Gaynor", 1978],
+  ["Le Freak", "Chic", 1978],
+  ["Y.M.C.A.", "Village People", 1978],
+  ["Sultans of Swing", "Dire Straits", 1978],
+  ["Heart of Glass", "Blondie", 1979],
+  ["Another Brick in the Wall, Pt. 2", "Pink Floyd", 1979],
+  ["Rapper's Delight", "The Sugarhill Gang", 1979],
+  ["Another One Bites the Dust", "Queen", 1980],
+  ["Tainted Love", "Soft Cell", 1981],
+  ["Under Pressure", "Queen & David Bowie", 1981],
+  ["Don't Stop Believin'", "Journey", 1981],
+  ["Africa", "Toto", 1982],
+  ["Billie Jean", "Michael Jackson", 1983],
+  ["Beat It", "Michael Jackson", 1983],
+  ["Every Breath You Take", "The Police", 1983],
+  ["Blue Monday", "New Order", 1983],
+  ["Relax", "Frankie Goes to Hollywood", 1983],
+  ["Girls Just Want to Have Fun", "Cyndi Lauper", 1983],
+  ["Like a Virgin", "Madonna", 1984],
+  ["Purple Rain", "Prince", 1984],
+  ["Careless Whisper", "George Michael", 1984],
+  ["Wake Me Up Before You Go-Go", "Wham!", 1984],
+  ["Take On Me", "a-ha", 1985],
+  ["Livin' on a Prayer", "Bon Jovi", 1986],
+  ["Sweet Child O' Mine", "Guns N' Roses", 1987],
+  ["Never Gonna Give You Up", "Rick Astley", 1987],
+  ["Faith", "George Michael", 1987],
+  ["Push It", "Salt-N-Pepa", 1987],
+  ["With or Without You", "U2", 1987],
+  ["Like a Prayer", "Madonna", 1989],
+  ["Pump Up the Jam", "Technotronic", 1989],
+  ["Fight the Power", "Public Enemy", 1989],
+  ["Personal Jesus", "Depeche Mode", 1989],
+  ["Enjoy the Silence", "Depeche Mode", 1990],
+  ["Nothing Compares 2 U", "Sinead O'Connor", 1990],
+  ["Groove Is in the Heart", "Deee-Lite", 1990],
+  ["Ice Ice Baby", "Vanilla Ice", 1990],
+  ["U Can't Touch This", "MC Hammer", 1990],
+  ["Smells Like Teen Spirit", "Nirvana", 1991],
+  ["Losing My Religion", "R.E.M.", 1991],
+  ["Enter Sandman", "Metallica", 1991],
+  ["Get Ready for This", "2 Unlimited", 1991],
+  ["Creep", "Radiohead", 1992],
+  ["Jump Around", "House of Pain", 1992],
+  ["Rhythm Is a Dancer", "Snap!", 1992],
+  ["Under the Bridge", "Red Hot Chili Peppers", 1992],
+  ["What Is Love", "Haddaway", 1993],
+  ["No Limit", "2 Unlimited", 1993],
+  ["Mr. Vain", "Culture Beat", 1993],
+  ["Zombie", "The Cranberries", 1994],
+  ["Sabotage", "Beastie Boys", 1994],
+  ["Juicy", "The Notorious B.I.G.", 1994],
+  ["Basket Case", "Green Day", 1994],
+  ["Cotton Eye Joe", "Rednex", 1994],
+  ["Saturday Night", "Whigfield", 1994],
+  ["Suds & Soda", "dEUS", 1994],
+  ["Wonderwall", "Oasis", 1995],
+  ["Gangsta's Paradise", "Coolio", 1995],
+  ["California Love", "2Pac", 1995],
+  ["Insomnia", "Faithless", 1995],
+  ["Killing Me Softly With His Song", "Fugees", 1996],
+  ["Wannabe", "Spice Girls", 1996],
+  ["Firestarter", "The Prodigy", 1996],
+  ["Coco Jamboo", "Mr. President", 1996],
+  ["Freed from Desire", "Gala", 1996],
+  ["Bitter Sweet Symphony", "The Verve", 1997],
+  ["Barbie Girl", "Aqua", 1997],
+  ["MMMBop", "Hanson", 1997],
+  ["Torn", "Natalie Imbruglia", 1997],
+  ["Around the World", "Daft Punk", 1997],
+  ["Song 2", "Blur", 1997],
+  ["Tubthumping", "Chumbawamba", 1997],
+  ["...Baby One More Time", "Britney Spears", 1998],
+  ["Believe", "Cher", 1998],
+  ["The Rockafeller Skank", "Fatboy Slim", 1998],
+  ["Livin' la Vida Loca", "Ricky Martin", 1999],
+  ["No Scrubs", "TLC", 1999],
+  ["Blue (Da Ba Dee)", "Eiffel 65", 1999],
+  ["Sandstorm", "Darude", 1999],
+  ["Better Off Alone", "Alice Deejay", 1999],
+  ["Instant Street", "dEUS", 1999],
+  ["Yellow", "Coldplay", 2000],
+  ["Stan", "Eminem", 2000],
+  ["Rock DJ", "Robbie Williams", 2000],
+  ["One More Time", "Daft Punk", 2000],
+  ["Around the World (La La La La La)", "ATC", 2000],
+  ["Toca's Miracle", "Fragma", 2000],
+  ["Can't Get You Out of My Head", "Kylie Minogue", 2001],
+  ["Chop Suey!", "System of a Down", 2001],
+  ["In the End", "Linkin Park", 2001],
+  ["Murder on the Dancefloor", "Sophie Ellis-Bextor", 2001],
+  ["Lose Yourself", "Eminem", 2002],
+  ["Clocks", "Coldplay", 2002],
+  ["The Scientist", "Coldplay", 2002],
+  ["Satisfaction", "Benny Benassi", 2002],
+  ["In Da Club", "50 Cent", 2003],
+  ["Crazy in Love", "Beyonce", 2003],
+  ["Seven Nation Army", "The White Stripes", 2003],
+  ["Hey Ya!", "OutKast", 2003],
+  ["Toxic", "Britney Spears", 2003],
+  ["Mr. Brightside", "The Killers", 2003],
+  ["Numb", "Linkin Park", 2003],
+  ["Bring Me to Life", "Evanescence", 2003],
+  ["Take Me Out", "Franz Ferdinand", 2004],
+  ["American Idiot", "Green Day", 2004],
+  ["Boulevard of Broken Dreams", "Green Day", 2004],
+  ["E Talking", "Soulwax", 2004],
+  ["Feel Good Inc.", "Gorillaz", 2005],
+  ["Crazy", "Gnarls Barkley", 2006],
+  ["Chasing Cars", "Snow Patrol", 2006],
+  ["SexyBack", "Justin Timberlake", 2006],
+  ["Rehab", "Amy Winehouse", 2006],
+  ["Hips Don't Lie", "Shakira", 2006],
+  ["Umbrella", "Rihanna", 2007],
+  ["Viva la Vida", "Coldplay", 2008],
+  ["Poker Face", "Lady Gaga", 2008],
+  ["Just Dance", "Lady Gaga", 2008],
+  ["Single Ladies (Put a Ring on It)", "Beyonce", 2008],
+  ["Use Somebody", "Kings of Leon", 2008],
+  ["I Gotta Feeling", "The Black Eyed Peas", 2009],
+  ["Empire State of Mind", "Jay-Z & Alicia Keys", 2009],
+  ["Boom Boom Pow", "The Black Eyed Peas", 2009],
+  ["Bad Romance", "Lady Gaga", 2009],
+  ["Alors on danse", "Stromae", 2009],
+  ["Rolling in the Deep", "Adele", 2010],
+  ["Waka Waka (This Time for Africa)", "Shakira", 2010],
+  ["Someone Like You", "Adele", 2011],
+  ["Party Rock Anthem", "LMFAO", 2011],
+  ["Somebody That I Used to Know", "Gotye", 2011],
+  ["Titanium", "David Guetta feat. Sia", 2011],
+  ["Call Me Maybe", "Carly Rae Jepsen", 2012],
+  ["Gangnam Style", "PSY", 2012],
+  ["Thrift Shop", "Macklemore & Ryan Lewis", 2012],
+  ["Get Lucky", "Daft Punk", 2013],
+  ["Blurred Lines", "Robin Thicke", 2013],
+  ["Wake Me Up", "Avicii", 2013],
+  ["Royals", "Lorde", 2013],
+  ["Happy", "Pharrell Williams", 2013],
+  ["Papaoutai", "Stromae", 2013],
+  ["Formidable", "Stromae", 2013],
+  ["All About That Bass", "Meghan Trainor", 2014],
+  ["Uptown Funk", "Mark Ronson feat. Bruno Mars", 2014],
+  ["Shake It Off", "Taylor Swift", 2014],
+  ["Blank Space", "Taylor Swift", 2014],
+  ["Bailando", "Enrique Iglesias", 2014],
+  ["Lean On", "Major Lazer", 2015],
+  ["Hotline Bling", "Drake", 2015],
+  ["Hello", "Adele", 2015],
+  ["Can't Stop the Feeling!", "Justin Timberlake", 2016],
+  ["Closer", "The Chainsmokers", 2016],
+  ["Despacito", "Luis Fonsi", 2017],
+  ["Shape of You", "Ed Sheeran", 2017],
+  ["Havana", "Camila Cabello", 2017],
+  ["Believer", "Imagine Dragons", 2017],
+  ["God's Plan", "Drake", 2018],
+  ["thank u, next", "Ariana Grande", 2018],
+  ["Sunflower", "Post Malone & Swae Lee", 2018],
+  ["Balance ton quoi", "Angele", 2018],
+  ["Old Town Road", "Lil Nas X", 2019],
+  ["bad guy", "Billie Eilish", 2019],
+  ["Don't Start Now", "Dua Lipa", 2019],
+  ["Blinding Lights", "The Weeknd", 2019],
+  ["Dance Monkey", "Tones and I", 2019],
+  ["Cruel Summer", "Taylor Swift", 2019],
+  ["Watermelon Sugar", "Harry Styles", 2019],
+  ["Arcade", "Duncan Laurence", 2019],
+  ["Dynamite", "BTS", 2020],
+  ["Levitating", "Dua Lipa", 2020],
+  ["Heat Waves", "Glass Animals", 2020],
+  ["drivers license", "Olivia Rodrigo", 2021],
+  ["good 4 u", "Olivia Rodrigo", 2021],
+  ["STAY", "The Kid LAROI & Justin Bieber", 2021],
+  ["Bruxelles je t'aime", "Angele", 2021],
+  ["As It Was", "Harry Styles", 2022],
+  ["About Damn Time", "Lizzo", 2022],
+  ["Anti-Hero", "Taylor Swift", 2022],
+  ["Kill Bill", "SZA", 2022],
+  ["Calm Down", "Rema", 2022],
+  ["Flowers", "Miley Cyrus", 2023],
+  ["Paint The Town Red", "Doja Cat", 2023],
+  ["vampire", "Olivia Rodrigo", 2023],
+  ["Dance The Night", "Dua Lipa", 2023],
+  ["Cha Cha Cha", "Kaarija", 2023],
+  ["Texas Hold 'Em", "Beyonce", 2024],
+  ["Espresso", "Sabrina Carpenter", 2024],
+  ["BIRDS OF A FEATHER", "Billie Eilish", 2024],
+  ["Not Like Us", "Kendrick Lamar", 2024],
+  ["Die With A Smile", "Lady Gaga & Bruno Mars", 2024],
+];
+
+const PALETTE = [
+  { name: "Ruby", hex: "#FF3B5C" },
+  { name: "Gold", hex: "#F5B841" },
+  { name: "Mint", hex: "#2ED3B7" },
+  { name: "Sky", hex: "#4EA8FF" },
+  { name: "Orchid", hex: "#C77DFF" },
+  { name: "Lime", hex: "#A3E635" },
+  { name: "Coral", hex: "#FF8A5B" },
+  { name: "Ice", hex: "#7DD3FC" },
+];
+
+/* ------------------------------------------------------------------ */
+/*  STYLES                                                             */
+/* ------------------------------------------------------------------ */
+const CSS = `
+.tt *, .tt *::before, .tt *::after { box-sizing: border-box; }
+.tt {
+  --ink:#0A0D13; --panel:#141922; --panel2:#1D2431; --line:#2B3444;
+  --cream:#F3EDE0; --dim:#8B97AA; --hot:#FF3B5C; --gold:#F5B841; --mint:#2ED3B7;
+  --disp: "Arial Narrow","Helvetica Neue Condensed",'Roboto Condensed',Impact,system-ui,sans-serif;
+  --body: ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --mono: ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  background:
+    radial-gradient(120% 70% at 50% -10%, #1B2331 0%, rgba(10,13,19,0) 60%),
+    var(--ink);
+  color: var(--cream);
+  font-family: var(--body);
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+}
+.tt-wrap { max-width: 640px; margin: 0 auto; padding: 18px 16px 64px; }
+.tt h1,.tt h2,.tt h3 { margin:0; font-family:var(--disp); font-weight:700;
+  text-transform:uppercase; letter-spacing:.03em; line-height:.95; }
+.tt-logo { font-size: clamp(44px,15vw,84px); }
+.tt-logo em { font-style:normal; color:var(--hot); }
+.tt-kicker { font-family:var(--mono); font-size:10px; letter-spacing:.28em;
+  text-transform:uppercase; color:var(--dim); }
+.tt-sub { color:var(--dim); font-size:14px; line-height:1.55; }
+
+.tt-card { background:var(--panel); border:1px solid var(--line);
+  border-radius:18px; padding:16px; }
+.tt-card + .tt-card { margin-top:12px; }
+
+.tt-btn { width:100%; border:0; border-radius:14px; padding:15px 16px;
+  font-family:var(--disp); font-size:19px; text-transform:uppercase;
+  letter-spacing:.05em; background:var(--panel2); color:var(--cream);
+  cursor:pointer; -webkit-tap-highlight-color:transparent;
+  transition:transform .12s ease, filter .12s ease; }
+.tt-btn:active { transform:scale(.98); }
+.tt-btn:disabled { opacity:.35; cursor:default; }
+.tt-btn.primary { background:var(--hot); color:#fff; }
+.tt-btn.gold { background:var(--gold); color:#171106; }
+.tt-btn.mint { background:var(--mint); color:#062019; }
+.tt-btn.ghost { background:transparent; border:1px solid var(--line); color:var(--dim); }
+.tt-btn.sm { padding:10px 12px; font-size:14px; border-radius:11px; width:auto; }
+.tt-row { display:flex; gap:8px; }
+.tt-row > * { flex:1; }
+
+.tt-input { width:100%; background:#0E131B; border:1px solid var(--line);
+  border-radius:12px; padding:13px 14px; color:var(--cream); font-size:16px;
+  font-family:var(--body); outline:none; }
+.tt-input:focus-visible, .tt-btn:focus-visible { outline:2px solid var(--gold); outline-offset:2px; }
+
+/* ---- the record ---- */
+.tt-deck { display:flex; flex-direction:column; align-items:center; gap:14px;
+  padding:22px 16px; }
+.tt-vinyl { width:190px; height:190px; border-radius:50%; position:relative;
+  border:0; padding:0; cursor:pointer; -webkit-tap-highlight-color:transparent;
+  background:
+    repeating-radial-gradient(circle at 50% 50%, #10141b 0 2px, #171d27 2px 4px);
+  box-shadow: 0 0 0 1px #2A3342, 0 18px 44px rgba(0,0,0,.6),
+              inset 0 0 40px rgba(0,0,0,.8);
+  display:grid; place-items:center; }
+.tt-vinyl.spin .tt-label { animation: ttspin 2.4s linear infinite; }
+@keyframes ttspin { to { transform: rotate(360deg); } }
+.tt-label { width:86px; height:86px; border-radius:50%; background:var(--hot);
+  display:grid; place-items:center; box-shadow: inset 0 0 0 6px rgba(0,0,0,.18); }
+.tt-label::after { content:""; position:absolute; width:11px; height:11px;
+  border-radius:50%; background:var(--ink); box-shadow:inset 0 0 0 1px #333; }
+.tt-play { position:absolute; z-index:2; font-size:30px; line-height:1;
+  color:#fff; text-shadow:0 2px 8px rgba(0,0,0,.5); pointer-events:none; }
+.tt-status { font-family:var(--mono); font-size:11px; letter-spacing:.16em;
+  text-transform:uppercase; color:var(--dim); text-align:center; }
+
+/* ---- timeline rail ---- */
+.tt-rail { display:flex; align-items:stretch; gap:0; overflow-x:auto;
+  padding:10px 2px 16px; scrollbar-width:thin; }
+.tt-rail::-webkit-scrollbar { height:5px; }
+.tt-rail::-webkit-scrollbar-thumb { background:var(--line); border-radius:9px; }
+.tt-disc { flex:0 0 auto; width:96px; border-radius:14px; padding:10px 8px;
+  background:var(--panel2); border:1px solid var(--line); text-align:center; }
+.tt-disc .yr { font-family:var(--mono); font-size:22px; font-weight:700;
+  letter-spacing:-.02em; }
+.tt-disc .tl { font-size:10px; color:var(--dim); margin-top:4px; line-height:1.25;
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+  overflow:hidden; }
+.tt-disc.new { border-color:var(--gold); background:#241F10; }
+.tt-disc.bad { border-color:var(--hot); background:#2A1218; }
+
+.tt-slot { flex:0 0 auto; width:44px; border:0; background:transparent;
+  cursor:pointer; display:grid; place-items:center; padding:0;
+  -webkit-tap-highlight-color:transparent; }
+.tt-slot span { width:26px; height:26px; border-radius:50%;
+  border:1px dashed var(--line); color:var(--dim); display:grid;
+  place-items:center; font-size:15px; transition:all .14s ease; }
+.tt-slot.on span { width:34px; height:34px; background:var(--gold);
+  border:0; color:#171106; font-weight:800; }
+.tt-slot:disabled { opacity:.25; cursor:default; }
+
+/* ---- join QR ---- */
+.tt-qr{display:flex;justify-content:center;align-items:center;margin:14px 0 4px}
+.tt-qr img{border-radius:10px;background:#fff;padding:10px;display:block;
+  image-rendering:pixelated;box-shadow:0 6px 22px rgba(0,0,0,.45)}
+
+/* ---- misc ---- */
+.tt-pill { display:inline-flex; align-items:center; gap:6px; padding:5px 10px;
+  border-radius:999px; background:var(--panel2); border:1px solid var(--line);
+  font-family:var(--mono); font-size:11px; letter-spacing:.1em;
+  text-transform:uppercase; color:var(--dim); }
+.tt-turn { display:flex; align-items:center; gap:10px; }
+.tt-dot { width:12px; height:12px; border-radius:50%; flex:0 0 auto; }
+.tt-score { display:flex; align-items:center; gap:10px; padding:9px 0;
+  border-bottom:1px solid var(--line); }
+.tt-score:last-child { border-bottom:0; }
+.tt-score .nm { flex:1; font-size:15px; }
+.tt-score .n { font-family:var(--mono); font-size:17px; font-weight:700; }
+.tt-code { font-family:var(--mono); font-size:38px; letter-spacing:.22em;
+  font-weight:700; color:var(--gold); text-align:center; }
+.tt-verdict { font-family:var(--disp); font-size:40px; text-transform:uppercase;
+  letter-spacing:.02em; }
+.tt-link { color:var(--mint); font-size:14px; text-decoration:none;
+  border-bottom:1px solid rgba(46,211,183,.35); }
+.tt-note { font-size:12px; color:var(--dim); line-height:1.5; }
+.tt-spoil { filter:blur(9px); user-select:none; }
+.tt-yr { font-family:var(--mono); font-size:30px; font-weight:700;
+  color:var(--gold); letter-spacing:-.02em; }
+.tt-range { -webkit-appearance:none; appearance:none; width:100%; height:30px;
+  background:transparent; margin:2px 0 8px; display:block; }
+.tt-range::-webkit-slider-runnable-track { height:5px; border-radius:9px; background:var(--line); }
+.tt-range::-moz-range-track { height:5px; border-radius:9px; background:var(--line); }
+.tt-range::-webkit-slider-thumb { -webkit-appearance:none; appearance:none;
+  width:28px; height:28px; border-radius:50%; background:var(--gold);
+  border:3px solid var(--panel); margin-top:-12px; cursor:pointer; }
+.tt-range::-moz-range-thumb { width:24px; height:24px; border-radius:50%;
+  background:var(--gold); border:3px solid var(--panel); cursor:pointer; }
+.tt-modal { position:fixed; inset:0; z-index:50; padding:24px;
+  background:rgba(5,8,12,.985); display:grid; place-items:center; }
+.tt-modal-in { width:100%; max-width:420px; }
+.tt-flip { animation: ttflip .45s ease; }
+@keyframes ttflip { from { transform:rotateX(-88deg); opacity:0; } to { transform:none; opacity:1; } }
+@media (prefers-reduced-motion: reduce) {
+  .tt-vinyl.spin .tt-label { animation:none; }
+  .tt-flip { animation:none; }
+}
+`;
+
+/* ------------------------------------------------------------------ */
+/*  HELPERS                                                            */
+/* ------------------------------------------------------------------ */
+const clone = (o) => JSON.parse(JSON.stringify(o));
+const uid = () => Math.random().toString(36).slice(2, 9);
+const shuffle = (arr) => {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
+const makeCode = () => {
+  const L = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from({ length: 4 }, () => L[Math.floor(Math.random() * L.length)]).join("");
+};
+const spotifyUrl = (i) =>
+  "https://open.spotify.com/search/" + encodeURIComponent(SONGS[i][1] + " " + SONGS[i][0]);
+
+const joinLink = (c) =>
+  location.origin + location.pathname + "?room=" + encodeURIComponent(c);
+
+/* Inline QR as a data URI. Returns "" if the lib did not load, and the UI
+   just falls back to the big letter code. */
+function qrDataUri(text) {
+  try {
+    const q = qrcode(0, "M");
+    q.addData(text);
+    q.make();
+    return q.createDataURL(6, 8);
+  } catch (e) { return ""; }
+}
+
+/* ---- preview lookup (iTunes Search API, no key required) ---- */
+const previewCache = new Map();
+const norm = (s) =>
+  s.toLowerCase().replace(/\(.*?\)|\[.*?\]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+
+function jsonp(url) {
+  return new Promise((resolve, reject) => {
+    const cb = "ttcb_" + uid();
+    const s = document.createElement("script");
+    const done = (fn) => (arg) => {
+      clearTimeout(t);
+      try { delete window[cb]; } catch (e) { window[cb] = undefined; }
+      s.remove();
+      fn(arg);
+    };
+    const t = setTimeout(() => done(reject)(new Error("timeout")), 9000);
+    window[cb] = done(resolve);
+    s.onerror = () => done(reject)(new Error("blocked"));
+    s.src = url + "&callback=" + cb;
+    document.head.appendChild(s);
+  });
+}
+
+function pickTrack(results, title, artist) {
+  if (!results || !results.length) return null;
+  const t = norm(title), a = norm(artist);
+  const scored = results
+    .filter((r) => r && r.previewUrl)
+    .map((r) => {
+      const rt = norm(r.trackName || ""), ra = norm(r.artistName || "");
+      let sc = 0;
+      if (rt === t) sc += 6; else if (rt.includes(t) || t.includes(rt)) sc += 3;
+      if (ra === a) sc += 5; else if (ra.includes(a) || a.includes(ra)) sc += 2;
+      if (/karaoke|tribute|made popular|cover/i.test(r.collectionName || "")) sc -= 8;
+      if (/karaoke|tribute|cover band/i.test(r.artistName || "")) sc -= 8;
+      return { r, sc };
+    })
+    .sort((x, y) => y.sc - x.sc);
+  return scored.length && scored[0].sc > -4 ? scored[0].r : null;
+}
+
+/* Keep bursts off the iTunes endpoint: one request at a time, min gap. */
+let lastReq = 0;
+async function paced(fn) {
+  const wait = Math.max(0, lastReq + 350 - Date.now());
+  lastReq = Date.now() + wait;
+  if (wait) await new Promise((r) => setTimeout(r, wait));
+  return fn();
+}
+
+const previewFail = new Map();
+
+async function getPreview(idx) {
+  if (previewCache.has(idx)) return previewCache.get(idx);
+  const [title, artist] = SONGS[idx];
+  const base =
+    "https://itunes.apple.com/search?media=music&entity=song&limit=12&term=" +
+    encodeURIComponent(artist + " " + title);
+  let data = null;
+  try {
+    const res = await paced(() => fetch(base));
+    if (res.ok) data = await res.json();
+  } catch (e) { /* fall through to jsonp */ }
+  if (!data) {
+    try { data = await jsonp(base); } catch (e) { data = null; }
+  }
+
+  if (!data) {
+    /* Transient network failure. Deliberately do NOT cache this -- the old
+       build cached the null and poisoned that song for the whole session. */
+    const n = (previewFail.get(idx) || 0) + 1;
+    previewFail.set(idx, n);
+    if (n < 2) { await new Promise((r) => setTimeout(r, 700)); return getPreview(idx); }
+    previewFail.set(idx, 0);
+    return null;
+  }
+
+  const hit = pickTrack(data.results, title, artist);
+  const url = hit ? hit.previewUrl : null;
+  previewCache.set(idx, url);   // only ever cache a definitive answer
+  return url;
+}
+
+/* ---- room sync (Firebase, see TTSync above) ---- */
+const syncOn = () => !!(window.TTSync && window.TTSync.available());
+async function saveRoom(code, state) {
+  if (!syncOn()) return false;
+  await window.TTSync.ready();
+  return window.TTSync.create(code, state);
+}
+async function loadRoom(code) {
+  if (!syncOn()) return null;
+  await window.TTSync.ready();
+  return window.TTSync.get(code);
+}
+
+/* ---- remember who I am, so refreshing a phone does not brick that player ---- */
+const seatKey = (c) => "tt:seat:" + c;
+function saveSeat(code, id, host, name) {
+  try { localStorage.setItem(seatKey(code), JSON.stringify({ id, host, name })); } catch (e) {}
+}
+function loadSeat(code) {
+  try { return JSON.parse(localStorage.getItem(seatKey(code)) || "null"); } catch (e) { return null; }
+}
+
+/* ------------------------------------------------------------------ */
+/*  GAME LOGIC                                                         */
+/* ------------------------------------------------------------------ */
+function buildGame(names, settings) {
+  const pool = SONGS.map((_, i) => i).filter(
+    (i) => SONGS[i][2] >= settings.minYear && SONGS[i][2] <= settings.maxYear
+  );
+  const order = shuffle(pool);
+  const g = {
+    phase: "playing",
+    players: names.map((n, i) => ({ id: uid(), name: n, timeline: [], tokens: 1, c: i % PALETTE.length })),
+    order, pos: 0, turn: 0,
+    target: settings.target,
+    pending: null, log: [], winner: null, ts: Date.now(),
+  };
+  g.players.forEach((p) => { p.timeline = [g.order[g.pos]]; g.pos += 1; });
+  return g;
+}
+
+function checkSlot(timelineYears, year, slot) {
+  const okL = slot === 0 || year >= timelineYears[slot - 1];
+  const okR = slot === timelineYears.length || year <= timelineYears[slot];
+  return okL && okR;
+}
+
+/* ------------------------------------------------------------------ */
+/*  APP                                                                */
+/* ------------------------------------------------------------------ */
+function App() {
+  const [view, setView] = useState("home");          // home|setup|lobby|join|game
+  const [mode, setMode] = useState("local");         // local|online
+  const [code, setCode] = useState("");
+  const [myId, setMyId] = useState(null);
+  const [amHost, setAmHost] = useState(false);
+  const [game, setGame] = useState(null);
+  const [names, setNames] = useState(["Player 1", "Player 2"]);
+  const [settings, setSettings] = useState({ target: 10, minYear: 1954, maxYear: 2024 });
+  const [joinCode, setJoinCode] = useState("");
+  const [joinName, setJoinName] = useState("");
+  const [joinErr, setJoinErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [slot, setSlot] = useState(null);
+  const [speaker, setSpeaker] = useState(true);
+  const [showScores, setShowScores] = useState(false);
+  const [djDevice, setDjDevice] = useState(true);
+  const [djOpen, setDjOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  /* -- ?room=CODE deep link (QR scan lands here) -- */
+  useEffect(() => {
+    let r = "";
+    try {
+      r = (new URLSearchParams(window.location.search).get("room") || "")
+        .toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 4);
+    } catch (e) {}
+    if (r.length === 4) {
+      setJoinCode(r);
+      const seat = loadSeat(r);
+      if (seat && seat.name) setJoinName(seat.name);
+      setMode("online");
+      setView("join");
+    }
+  }, []);
+
+  const gameRef = useRef(null);
+  const writeRef = useRef(null);
+  useEffect(() => { gameRef.current = game; }, [game]);
+
+  /* -- state writer -- */
+  const applyGame = useCallback((fn) => {
+    setGame((prev) => {
+      if (!prev) return prev;
+      const next = fn(clone(prev));
+      if (!next) return prev;
+      next.ts = Date.now();
+      writeRef.current = next;
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "online" || !code || !writeRef.current) return;
+    const s = writeRef.current;
+    writeRef.current = null;
+    if (syncOn()) window.TTSync.write(code, s);
+  }, [game, mode, code]);
+
+  /* -- live room subscription (push, not polling) -- */
+  useEffect(() => {
+    if (mode !== "online" || !code || !syncOn()) return;
+    let dead = false, off = null;
+    window.TTSync.ready().then(() => {
+      if (dead) return;
+      off = window.TTSync.subscribe(code, (s) => {
+        if (dead || !s) return;
+        const cur = gameRef.current;
+        if (!cur || s.ts > cur.ts) { setGame(s); setSlot(null); }
+      });
+    });
+    return () => { dead = true; if (off) off(); };
+  }, [mode, code]);
+
+  /* -- presence -- */
+  const [present, setPresent] = useState({});
+  useEffect(() => {
+    if (mode !== "online" || !code || !myId || !syncOn()) return;
+    let dead = false, offMine = null, offAll = null;
+    const me = (game && game.players.find((p) => p.id === myId)) || {};
+    window.TTSync.ready().then(() => {
+      if (dead) return;
+      offMine = window.TTSync.presence(code, myId, me.name || "?");
+      offAll = window.TTSync.watchPresence(code, (v) => { if (!dead) setPresent(v); });
+    });
+    return () => { dead = true; if (offMine) offMine(); if (offAll) offAll(); };
+  }, [mode, code, myId]);
+
+  /* -- audio -- */
+  const audioRef = useRef(null);
+  const [aStatus, setAStatus] = useState("idle");  // idle|loading|ready|none
+  const [playing, setPlaying] = useState(false);
+
+  const unlockedRef = useRef(false);
+  const [progress, setProgress] = useState(0);
+
+  useEffect(() => {
+    const a = new Audio();
+    a.preload = "auto";
+    a.playsInline = true;
+    a.setAttribute("playsinline", "");
+    const end = () => setPlaying(false);
+    const time = () => setProgress(a.duration ? a.currentTime / a.duration : 0);
+    a.addEventListener("ended", end);
+    a.addEventListener("pause", end);
+    a.addEventListener("timeupdate", time);
+    audioRef.current = a;
+
+    /* iOS/Safari will not play audio that was not started by a user gesture.
+       Prime the element on the very first touch so the first real Play is
+       instant instead of silently refused. */
+    const unlock = () => {
+      if (unlockedRef.current) return;
+      unlockedRef.current = true;
+      try { a.load(); } catch (e) {}
+      window.removeEventListener("touchend", unlock);
+      window.removeEventListener("pointerdown", unlock);
+    };
+    window.addEventListener("touchend", unlock, { once: true, passive: true });
+    window.addEventListener("pointerdown", unlock, { once: true });
+
+    return () => {
+      a.pause();
+      a.removeEventListener("ended", end);
+      a.removeEventListener("pause", end);
+      a.removeEventListener("timeupdate", time);
+      window.removeEventListener("touchend", unlock);
+      window.removeEventListener("pointerdown", unlock);
+    };
+  }, []);
+
+  const currentIdx = game && game.order ? game.order[game.pos] : null;
+
+  useEffect(() => {
+    if (currentIdx == null) return;
+    let dead = false;
+    setDjOpen(false);
+    setAStatus("loading");
+    if (audioRef.current) { audioRef.current.pause(); audioRef.current.removeAttribute("src"); }
+    setPlaying(false);
+    getPreview(currentIdx).then((url) => {
+      if (dead) return;
+      if (url && audioRef.current) { audioRef.current.src = url; setAStatus("ready"); }
+      else setAStatus("none");
+    }).catch(() => { if (!dead) setAStatus("none"); });
+    /* Warm the next few so the DJ never waits on a lookup mid-party. */
+    if (game && game.order) {
+      for (let k = 1; k <= 3; k++) {
+        const nxt = game.order[game.pos + k];
+        if (nxt != null) getPreview(nxt).catch(() => {});
+      }
+    }
+    return () => { dead = true; };
+  }, [currentIdx]);
+
+  const togglePlay = () => {
+    const a = audioRef.current;
+    if (!a || aStatus !== "ready") return;
+    unlockedRef.current = true;
+    if (playing) { a.pause(); setPlaying(false); return; }
+    try { a.currentTime = 0; } catch (e) {}
+    setProgress(0);
+    const p = a.play();
+    if (p && p.catch) {
+      p.catch(() => {
+        /* One retry: on iOS the first attempt can be refused while the
+           element is still settling, even inside a gesture. */
+        const again = a.play();
+        if (again && again.catch) again.catch(() => { setPlaying(false); setAStatus("none"); });
+      });
+    }
+    setPlaying(true);
+  };
+  const stopAudio = () => {
+    const a = audioRef.current;
+    if (a) { a.pause(); try { a.currentTime = 0; } catch (e) {} }
+    setPlaying(false);
+    setProgress(0);
+  };
+
+  /* -- actions -- */
+  const startLocal = () => {
+    const clean = names.map((n) => n.trim()).filter(Boolean);
+    if (clean.length < 2) return;
+    setMode("local"); setMyId(null); setAmHost(true);
+    setGame(buildGame(clean, settings));
+    setView("game");
+  };
+
+  const createRoom = async () => {
+    if (!syncOn()) { setJoinErr("Can't reach the server \u2014 check your connection."); return; }
+    setBusy(true);
+    const c = makeCode();
+    const id = uid();
+    const room = {
+      phase: "lobby",
+      players: [{ id, name: names[0].trim() || "Host", timeline: [], tokens: 1, c: 0 }],
+      order: [], pos: 0, turn: 0, target: settings.target,
+      minYear: settings.minYear, maxYear: settings.maxYear,
+      pending: null, log: [], winner: null, hostId: id, ts: Date.now(),
+    };
+    const ok = await saveRoom(c, room);
+    setBusy(false);
+    if (!ok) { setJoinErr("Couldn't open a room. Check your connection and try again."); return; }
+    saveSeat(c, id, true, room.players[0].name);
+    setCode(c); setMyId(id); setAmHost(true); setMode("online");
+    setGame(room); setSpeaker(true); setView("game");
+  };
+
+  const doJoin = async () => {
+    const c = joinCode.trim().toUpperCase();
+    const n = joinName.trim();
+    if (c.length < 4 || !n) { setJoinErr("Enter the 4-letter code and your name."); return; }
+    if (!syncOn()) { setJoinErr("Can't reach the server \u2014 check your connection."); return; }
+    setBusy(true);
+    await window.TTSync.ready();
+    const existing = await window.TTSync.get(c);
+    if (!existing) {
+      setBusy(false);
+      setJoinErr("No room with that code. Check the letters with the host.");
+      return;
+    }
+
+    /* Reconnect: this phone already holds a seat in this room, so take it
+       back instead of joining as a second player. */
+    const seat = loadSeat(c);
+    if (seat && existing.players.some((p) => p.id === seat.id)) {
+      setBusy(false); setJoinErr("");
+      setCode(c); setMyId(seat.id); setAmHost(!!seat.host); setMode("online");
+      setGame(existing); setSpeaker(!!seat.host); setDjDevice(!!seat.host); setView("game");
+      return;
+    }
+
+    if (existing.phase !== "lobby") { setBusy(false); setJoinErr("That game already started."); return; }
+
+    const id = uid();
+    const res = await window.TTSync.join(
+      c, { id, name: n, timeline: [], tokens: 1, c: 0 }, PALETTE.length
+    );
+    setBusy(false);
+    if (!res.ok || !res.room) {
+      const started = res.room && res.room.phase !== "lobby";
+      const full = res.room && res.room.players.length >= 10;
+      setJoinErr(started ? "That game already started."
+        : full ? "That room is full."
+        : "Couldn't join that room. Try again.");
+      return;
+    }
+    saveSeat(c, id, false, n);
+    setCode(c); setMyId(id); setAmHost(false); setMode("online");
+    setGame(res.room); setSpeaker(false); setDjDevice(false); setView("game");
+  };
+
+  const startOnline = () => {
+    applyGame((g) => {
+      if (g.players.length < 2) return null;
+      const pool = SONGS.map((_, i) => i).filter(
+        (i) => SONGS[i][2] >= (g.minYear || 1954) && SONGS[i][2] <= (g.maxYear || 2024)
+      );
+      g.order = shuffle(pool); g.pos = 0; g.turn = 0; g.phase = "playing";
+      g.players.forEach((p) => { p.timeline = [g.order[g.pos]]; g.pos += 1; });
+      return g;
+    });
+  };
+
+  const submit = () => {
+    if (slot == null) return;
+    stopAudio();
+    applyGame((g) => {
+      const p = g.players[g.turn];
+      const idx = g.order[g.pos];
+      const yrs = p.timeline.map((i) => SONGS[i][2]);
+      g.pending = { slot, correct: checkSlot(yrs, SONGS[idx][2], slot), idx };
+      g.phase = "reveal";
+      return g;
+    });
+  };
+
+  const nextTurn = (bonus) => {
+    stopAudio();
+    setSlot(null);
+    applyGame((g) => {
+      const p = g.players[g.turn];
+      const { correct, idx } = g.pending;
+      if (correct) {
+        p.timeline.push(idx);
+        p.timeline.sort((a, b) => SONGS[a][2] - SONGS[b][2]);
+      }
+      if (bonus) p.tokens += 1;
+      g.log.unshift({ n: p.name, idx, correct });
+      if (g.log.length > 40) g.log.pop();
+      g.pending = null;
+      if (p.timeline.length >= g.target) { g.phase = "over"; g.winner = p.id; return g; }
+      g.pos += 1;
+      if (g.pos >= g.order.length) { g.phase = "over"; g.winner = null; return g; }
+      g.turn = (g.turn + 1) % g.players.length;
+      g.phase = "playing";
+      return g;
+    });
+  };
+
+  const skipTrack = () => {
+    stopAudio(); setSlot(null);
+    applyGame((g) => {
+      const p = g.players[g.turn];
+      if (p.tokens < 1) return null;
+      p.tokens -= 1; g.pos += 1;
+      if (g.pos >= g.order.length) { g.phase = "over"; g.winner = null; }
+      return g;
+    });
+  };
+
+  const quit = () => {
+    stopAudio();
+    setGame(null); setCode(""); setMyId(null); setSlot(null); setView("home");
+  };
+
+  /* ---------------------------------------------------------------- */
+  const S = <style>{CSS}</style>;
+
+  /* ---- HOME ---- */
+  if (view === "home") {
+    return (
+      <div className="tt">{S}
+        <div className="tt-wrap">
+          <div className="tt-kicker">Name the year. Build the timeline.</div>
+          <h1 className="tt-logo">Time<em>line</em><br />Tunes</h1>
+          <p className="tt-sub" style={{ marginTop: 14 }}>
+            A song plays. You decide where it slots into your run of years. Get it right
+            and it stays. Ten in a row and you win the night.
+          </p>
+          <div style={{ height: 22 }} />
+          <button className="tt-btn primary" onClick={() => { setMode("local"); setView("setup"); }}>
+            One device, passed around
+          </button>
+          <div style={{ height: 10 }} />
+          <button className="tt-btn gold" onClick={() => { setMode("online"); setView("setup"); }}>
+            Everyone on their own phone
+          </button>
+          <div style={{ height: 10 }} />
+          <button className="tt-btn ghost" onClick={() => { setMode("online"); setView("join"); setJoinErr(""); }}>
+            Join with a code
+          </button>
+
+          <div className="tt-card" style={{ marginTop: 22 }}>
+            <h3 style={{ fontSize: 20, marginBottom: 10 }}>How a turn goes</h3>
+            <ol className="tt-sub" style={{ paddingLeft: 18, margin: 0 }}>
+              <li>Tap play. A 30-second clip starts — no title, no artist, just the song.</li>
+              <li>The guesser taps a gap in their timeline where they think it belongs.</li>
+              <li>Lock it in. Right = the song joins the timeline. Wrong = it's gone.</li>
+              <li>Call the title or artist out loud before locking in and you earn a token.</li>
+              <li>Spend a token to throw away a song you have no clue about.</li>
+            </ol>
+          </div>
+          <p className="tt-note" style={{ marginTop: 14 }}>
+            Clips play in the game itself, so keep one phone on speaker and mute the rest. If a
+            song can't be found, that turn falls back to a DJ handing the phone over — the title
+            stays hidden either way.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  /* ---- SETUP ---- */
+  if (view === "setup") {
+    const online = mode === "online";
+    const deckSize = SONGS.filter(
+      (s) => s[2] >= settings.minYear && s[2] <= settings.maxYear
+    ).length;
+    return (
+      <div className="tt">{S}
+        <div className="tt-wrap">
+          <button className="tt-btn ghost sm" onClick={() => setView("home")}>Back</button>
+          <h2 style={{ fontSize: 34, marginTop: 16 }}>{online ? "Open a room" : "Who's playing"}</h2>
+          <p className="tt-sub" style={{ marginTop: 8 }}>
+            {online
+              ? "You get a four-letter code. Everyone else opens this same link and joins with it."
+              : "Add everyone at the table. The device gets passed to whoever's turn it is."}
+          </p>
+
+          <div className="tt-card" style={{ marginTop: 16 }}>
+            {(online ? names.slice(0, 1) : names).map((n, i) => (
+              <div key={i} style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+                <span className="tt-dot" style={{ background: PALETTE[i % PALETTE.length].hex, alignSelf: "center" }} />
+                <input
+                  className="tt-input" value={n} maxLength={14}
+                  placeholder={online ? "Your name" : "Player " + (i + 1)}
+                  onChange={(e) => { const c = names.slice(); c[i] = e.target.value; setNames(c); }}
+                />
+                {!online && names.length > 2 && (
+                  <button className="tt-btn ghost sm"
+                    onClick={() => setNames(names.filter((_, k) => k !== i))}>×</button>
+                )}
+              </div>
+            ))}
+            {!online && names.length < 8 && (
+              <button className="tt-btn ghost sm"
+                onClick={() => setNames([...names, "Player " + (names.length + 1)])}>
+                Add player
+              </button>
+            )}
+          </div>
+
+          <div className="tt-card">
+            <div className="tt-kicker" style={{ marginBottom: 10 }}>Cards needed to win</div>
+            <div className="tt-row">
+              {[6, 8, 10, 12].map((t) => (
+                <button key={t}
+                  className={"tt-btn sm " + (settings.target === t ? "gold" : "ghost")}
+                  style={{ flex: 1 }}
+                  onClick={() => setSettings({ ...settings, target: t })}>{t}</button>
+              ))}
+            </div>
+            <div className="tt-kicker" style={{ margin: "18px 0 8px" }}>Years in the deck</div>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 4 }}>
+              <span className="tt-yr">{settings.minYear}</span>
+              <span style={{ color: "var(--dim)" }}>to</span>
+              <span className="tt-yr">{settings.maxYear}</span>
+            </div>
+            <label className="tt-note" htmlFor="tt-min">Earliest</label>
+            <input id="tt-min" className="tt-range" type="range" min={1954} max={2024} step={1}
+              value={settings.minYear}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setSettings((s) => ({ ...s, minYear: v, maxYear: Math.max(v, s.maxYear) }));
+              }} />
+            <label className="tt-note" htmlFor="tt-max">Latest</label>
+            <input id="tt-max" className="tt-range" type="range" min={1954} max={2024} step={1}
+              value={settings.maxYear}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setSettings((s) => ({ ...s, maxYear: v, minYear: Math.min(v, s.minYear) }));
+              }} />
+            <div className="tt-row" style={{ flexWrap: "wrap", marginTop: 10 }}>
+              {[
+                ["Everything", 1954, 2024],
+                ["80s + 90s", 1980, 1999],
+                ["90s only", 1990, 1999],
+                ["2000s on", 2000, 2024],
+              ].map(([l, a, b]) => (
+                <button key={l}
+                  className={"tt-btn sm " + (settings.minYear === a && settings.maxYear === b ? "gold" : "ghost")}
+                  style={{ flex: "1 1 40%" }}
+                  onClick={() => setSettings({ ...settings, minYear: a, maxYear: b })}>{l}</button>
+              ))}
+            </div>
+            <p className="tt-note" style={{ marginTop: 12 }}>
+              {deckSize} songs in this deck.
+              {deckSize < 25 && " Widen the range — you'll run out fast."}
+            </p>
+          </div>
+
+          {joinErr && <p className="tt-note" style={{ color: "#FF3B5C", marginTop: 10 }}>{joinErr}</p>}
+          <div style={{ height: 14 }} />
+          <button className="tt-btn primary" disabled={busy || deckSize < 12}
+            onClick={online ? createRoom : startLocal}>
+            {busy ? "Opening…" : deckSize < 12 ? "Not enough songs in that range" : online ? "Create room" : "Start playing"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  /* ---- JOIN ---- */
+  if (view === "join") {
+    return (
+      <div className="tt">{S}
+        <div className="tt-wrap">
+          <button className="tt-btn ghost sm" onClick={() => setView("home")}>Back</button>
+          <h2 style={{ fontSize: 34, marginTop: 16 }}>Join a room</h2>
+          <div className="tt-card" style={{ marginTop: 16 }}>
+            <div className="tt-kicker" style={{ marginBottom: 8 }}>Room code</div>
+            <input className="tt-input" value={joinCode} maxLength={4}
+              placeholder="ABCD" autoCapitalize="characters"
+              style={{ fontFamily: "var(--mono)", fontSize: 26, letterSpacing: ".2em", textAlign: "center" }}
+              onChange={(e) => setJoinCode(e.target.value.toUpperCase())} />
+            <div className="tt-kicker" style={{ margin: "16px 0 8px" }}>Your name</div>
+            <input className="tt-input" value={joinName} maxLength={14} placeholder="Sam"
+              onChange={(e) => setJoinName(e.target.value)} />
+          </div>
+          {joinErr && <p className="tt-note" style={{ color: "#FF3B5C" }}>{joinErr}</p>}
+          <div style={{ height: 12 }} />
+          <button className="tt-btn primary" onClick={doJoin} disabled={busy}>
+            {busy ? "Looking…" : "Join"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!game) return <div className="tt">{S}<div className="tt-wrap"><p className="tt-sub">Loading…</p></div></div>;
+
+  /* ---- LOBBY (online) ---- */
+  if (game.phase === "lobby") {
+    const qr = qrDataUri(joinLink(code));
+    const copyLink = () => {
+      const url = joinLink(code);
+      const done = () => { setCopied(true); setTimeout(() => setCopied(false), 1800); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(done, done);
+      } else done();
+    };
+    return (
+      <div className="tt">{S}
+        <div className="tt-wrap">
+          <div className="tt-kicker">Point a camera at this</div>
+          <div className="tt-qr">
+            {qr ? <img src={qr} alt={"QR code to join room " + code} width="168" height="168" /> : null}
+          </div>
+          <div className="tt-code" style={{ margin: "12px 0 6px" }}>{code}</div>
+          <p className="tt-sub">
+            Scan it, or open this page and tap <strong>Join with a code</strong> and type those four
+            letters. Names appear below as they arrive.
+          </p>
+          <button className="tt-btn ghost" style={{ marginTop: 6 }} onClick={copyLink}>
+            {copied ? "Link copied" : "Copy join link"}
+          </button>
+          <div className="tt-card" style={{ marginTop: 16 }}>
+            {game.players.map((p) => {
+              const here = p.id === myId || !!present[p.id];
+              return (
+                <div className="tt-score" key={p.id}>
+                  <span className="tt-dot" style={{ background: PALETTE[p.c].hex, opacity: here ? 1 : 0.3 }} />
+                  <span className="nm" style={{ opacity: here ? 1 : 0.45 }}>
+                    {p.name}{p.id === myId ? " (you)" : ""}
+                  </span>
+                  <span className="tt-pill">
+                    {p.id === game.hostId ? "Host" : here ? "Ready" : "Away"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ height: 14 }} />
+          {amHost ? (
+            <button className="tt-btn primary" onClick={startOnline} disabled={game.players.length < 2}>
+              {game.players.length < 2 ? "Waiting for one more…" : "Start the game"}
+            </button>
+          ) : (
+            <p className="tt-status">Waiting for the host to start</p>
+          )}
+          <div style={{ height: 10 }} />
+          <button className="tt-btn ghost" onClick={quit}>Leave</button>
+        </div>
+      </div>
+    );
+  }
+
+  /* ---- GAME OVER ---- */
+  if (game.phase === "over") {
+    const ranked = game.players.slice().sort(
+      (a, b) => b.timeline.length - a.timeline.length || b.tokens - a.tokens
+    );
+    const win = ranked[0];
+    return (
+      <div className="tt">{S}
+        <div className="tt-wrap">
+          <div className="tt-kicker">Final call</div>
+          <h1 style={{ fontSize: 54, margin: "8px 0 4px", color: PALETTE[win.c].hex }}>{win.name}</h1>
+          <h2 style={{ fontSize: 26 }}>takes it</h2>
+          <div className="tt-card" style={{ marginTop: 20 }}>
+            {ranked.map((p, i) => (
+              <div className="tt-score" key={p.id}>
+                <span className="n" style={{ width: 22, color: "var(--dim)" }}>{i + 1}</span>
+                <span className="tt-dot" style={{ background: PALETTE[p.c].hex }} />
+                <span className="nm">{p.name}</span>
+                <span className="tt-pill">{p.tokens} tok</span>
+                <span className="n">{p.timeline.length}</span>
+              </div>
+            ))}
+          </div>
+          <div className="tt-card">
+            <div className="tt-kicker" style={{ marginBottom: 10 }}>Songs from this game</div>
+            {game.log.slice(0, 20).map((l, i) => (
+              <div className="tt-score" key={i}>
+                <span className="n" style={{ width: 46, color: l.correct ? "var(--mint)" : "var(--hot)" }}>
+                  {SONGS[l.idx][2]}
+                </span>
+                <span className="nm" style={{ fontSize: 13 }}>
+                  <a className="tt-link" href={spotifyUrl(l.idx)} target="_blank" rel="noreferrer">
+                    {SONGS[l.idx][0]}
+                  </a>
+                  <span style={{ color: "var(--dim)" }}> — {SONGS[l.idx][1]}</span>
+                </span>
+              </div>
+            ))}
+          </div>
+          <div style={{ height: 14 }} />
+          <button className="tt-btn primary" onClick={quit}>New game</button>
+        </div>
+      </div>
+    );
+  }
+
+  /* ---- PLAYING / REVEAL ---- */
+  const cur = game.players[game.turn];
+  const isMine = mode === "local" || cur.id === myId || amHost;
+  const idx = game.pending ? game.pending.idx : game.order[game.pos];
+  const song = SONGS[idx];
+  const revealing = game.phase === "reveal";
+  const years = cur.timeline.map((i) => SONGS[i][2]);
+  const left = game.order.length - game.pos;
+
+  const rail = [];
+  for (let i = 0; i <= cur.timeline.length; i++) {
+    const chosen = revealing ? game.pending.slot === i : slot === i;
+    rail.push(
+      <button key={"s" + i}
+        className={"tt-slot" + (chosen ? " on" : "")}
+        disabled={!isMine || revealing}
+        aria-label={"Place here, position " + (i + 1)}
+        onClick={() => setSlot(i)}>
+        <span>{chosen ? "▾" : "+"}</span>
+      </button>
+    );
+    if (i < cur.timeline.length) {
+      const si = cur.timeline[i];
+      rail.push(
+        <div className="tt-disc" key={"d" + si + i}>
+          <div className="yr">{SONGS[si][2]}</div>
+          <div className="tl">{SONGS[si][0]}</div>
+        </div>
+      );
+    }
+  }
+  if (revealing) {
+    const ok = game.pending.correct;
+    rail.splice(game.pending.slot * 2 + 1, 0,
+      <div className={"tt-disc tt-flip " + (ok ? "new" : "bad")} key="rev">
+        <div className="yr">{song[2]}</div>
+        <div className="tl">{song[0]}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="tt">{S}
+      <div className="tt-wrap">
+        {/* header */}
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+          <span className="tt-pill">{left} left</span>
+          <span className="tt-pill">to {game.target}</span>
+          {mode === "online" && <span className="tt-pill">{code}</span>}
+          <div style={{ flex: 1 }} />
+          <button className="tt-btn ghost sm" onClick={() => setShowScores(!showScores)}>Scores</button>
+        </div>
+
+        {showScores && (
+          <div className="tt-card" style={{ marginBottom: 12 }}>
+            {game.players.map((p, i) => (
+              <div className="tt-score" key={p.id}>
+                <span className="tt-dot" style={{ background: PALETTE[p.c].hex }} />
+                <span className="nm">{p.name}{i === game.turn ? " ←" : ""}</span>
+                <span className="tt-pill">{p.tokens} tok</span>
+                <span className="n">{p.timeline.length}</span>
+              </div>
+            ))}
+            <div style={{ height: 10 }} />
+            <button className="tt-btn ghost sm" onClick={quit}>End game</button>
+          </div>
+        )}
+
+        {/* whose turn */}
+        <div className="tt-turn">
+          <span className="tt-dot" style={{ background: PALETTE[cur.c].hex, width: 16, height: 16 }} />
+          <h2 style={{ fontSize: 30 }}>
+            {isMine && mode === "online" && cur.id === myId ? "Your turn" : cur.name + "'s turn"}
+          </h2>
+        </div>
+
+        {/* deck */}
+        {!revealing && (
+          <div className="tt-deck">
+            {aStatus === "ready" ? (
+              <>
+                <button className={"tt-vinyl" + (playing ? " spin" : "")}
+                  onClick={togglePlay} disabled={!speaker}
+                  aria-label={playing ? "Pause clip" : "Play clip"}>
+                  <span className="tt-label" style={{ background: PALETTE[cur.c].hex }} />
+                  <span className="tt-play">{playing ? "❚❚" : "▶"}</span>
+                </button>
+                <div className="tt-status">
+                  {!speaker ? "Sound off on this device"
+                    : playing ? "Playing — 30 seconds" : "Tap to play"}
+                </div>
+                <button className="tt-btn ghost sm" onClick={() => setSpeaker(!speaker)}>
+                  {speaker ? "Mute this phone" : "Play sound here"}
+                </button>
+              </>
+            ) : djDevice ? (
+              <>
+                <div className="tt-kicker">You're the DJ</div>
+                <button className="tt-btn gold" onClick={() => setDjOpen(true)}>
+                  Show the song and play it
+                </button>
+                <p className="tt-note" style={{ textAlign: "center", maxWidth: 340 }}>
+                  {aStatus === "loading"
+                    ? "Looking for a clip…"
+                    : "Only you look. Start it in Spotify, come back, then hand the phone to " + cur.name + "."}
+                </p>
+                <button className="tt-btn ghost sm" onClick={() => setDjDevice(false)}>
+                  I'm not the DJ
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="tt-kicker">Ears open</div>
+                <h3 style={{ fontSize: 26 }}>The DJ is cueing it up</h3>
+                <button className="tt-btn ghost sm" onClick={() => setDjDevice(true)}>
+                  Make this the DJ phone
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {djOpen && (
+          <div className="tt-modal" onClick={() => setDjOpen(false)}>
+            <div className="tt-modal-in" onClick={(e) => e.stopPropagation()}>
+              <div className="tt-kicker">DJ only — keep the screen to yourself</div>
+              <h2 style={{ fontSize: 32, marginTop: 12 }}>{song[0]}</h2>
+              <div className="tt-sub" style={{ fontSize: 16 }}>{song[1]}</div>
+              <div style={{ height: 20 }} />
+              <a className="tt-btn primary" href={spotifyUrl(idx)} target="_blank" rel="noreferrer"
+                style={{ display: "block", textAlign: "center", textDecoration: "none" }}>
+                Open in Spotify
+              </a>
+              <p className="tt-note" style={{ marginTop: 10 }}>
+                Tap the top result. Let it run, skip into the chorus if the intro gives nothing away,
+                then come back here.
+              </p>
+              <div style={{ height: 16 }} />
+              <button className="tt-btn ghost" onClick={() => setDjOpen(false)}>
+                Hide the song
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* reveal */}
+        {revealing && (
+          <div className="tt-card" style={{ borderColor: game.pending.correct ? "var(--mint)" : "var(--hot)" }}>
+            <div className="tt-verdict" style={{ color: game.pending.correct ? "var(--mint)" : "var(--hot)" }}>
+              {game.pending.correct ? "Nailed it" : "Not quite"}
+            </div>
+            <div style={{ fontSize: 19, fontWeight: 600, marginTop: 8 }}>{song[0]}</div>
+            <div className="tt-sub">{song[1]} · {song[2]}</div>
+            <div style={{ height: 10 }} />
+            <a className="tt-link" href={spotifyUrl(idx)} target="_blank" rel="noreferrer">
+              Play the whole thing on Spotify →
+            </a>
+          </div>
+        )}
+
+        {/* timeline */}
+        <div style={{ marginTop: 16 }}>
+          <div className="tt-kicker" style={{ marginBottom: 4 }}>
+            {cur.name}'s timeline · {cur.timeline.length} of {game.target}
+          </div>
+          <div className="tt-rail">{rail}</div>
+        </div>
+
+        {/* controls */}
+        {!isMine ? (
+          <p className="tt-status" style={{ marginTop: 16 }}>Waiting for {cur.name}</p>
+        ) : revealing ? (
+          <>
+            <div className="tt-row">
+              <button className="tt-btn mint" onClick={() => nextTurn(true)}>
+                Called it — +1 token
+              </button>
+            </div>
+            <div style={{ height: 8 }} />
+            <button className="tt-btn primary" onClick={() => nextTurn(false)}>Next player</button>
+            <p className="tt-note" style={{ marginTop: 8 }}>
+              Take the token only if you said the title or the artist before locking in. Honour system.
+            </p>
+          </>
+        ) : (
+          <>
+            <button className="tt-btn primary" disabled={slot == null} onClick={submit}>
+              {slot == null ? "Pick a gap in the timeline" : "Lock it in"}
+            </button>
+            <div style={{ height: 8 }} />
+            <button className="tt-btn ghost" onClick={skipTrack} disabled={cur.tokens < 1}>
+              {cur.tokens < 1 ? "No tokens to skip" : "Skip this song (1 token)"}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>

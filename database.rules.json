@@ -1,0 +1,18 @@
+{
+  "rules": {
+    "rooms": {
+      "$code": {
+        ".read": "auth != null",
+        ".write": "auth != null",
+        "state": {
+          ".validate": "newData.hasChildren(['phase', 'players', 'ts'])"
+        },
+        "presence": {
+          "$pid": {
+            ".validate": "!newData.exists() || newData.hasChildren(['name', 't'])"
+          }
+        }
+      }
+    }
+  }
+}
